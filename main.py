@@ -1079,7 +1079,7 @@ def build_child_router() -> Router:
             media_type = "photo"
         elif message.audio:
             file_id = message.audio.file_id
-          media_type = "audio"
+            media_type = "audio"
 
         if not file_id:
             await message.answer("❌ Video, rasm yoki document fayl yuboring:")
