@@ -28,7 +28,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("kino-constructor")
 
-# --- Environment Variables ---
 PORT = int((os.getenv("PORT") or "10000").strip())
 WEBHOOK_HOST = (os.getenv("WEBHOOK_HOST") or "").strip().rstrip("/")
 MASTER_BOT_TOKEN = (os.getenv("MASTER_BOT_TOKEN") or "").strip()
@@ -44,7 +43,6 @@ MASTER_WEBHOOK_PATH = "/webhook/master"
 CHILD_WEBHOOK_PREFIX = "/webhook/child/"
 
 
-# --- FSM States ---
 class CreateBotState(StatesGroup):
     waiting_for_token = State()
     waiting_for_admin_id = State()
@@ -72,7 +70,6 @@ class BroadcastState(StatesGroup):
     waiting_for_message = State()
 
 
-# --- Keyboards ---
 def master_menu_kb(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text="➕ Kino bot yaratish"), KeyboardButton(text="🤖 Botlarim")],
@@ -105,14 +102,14 @@ def child_admin_kb() -> ReplyKeyboardMarkup:
 
 
 def bot_toggle_kb(bot_id: int, is_active: bool) -> InlineKeyboardMarkup:
-    if is_active:
-        btn = InlineKeyboardButton(text="🚫 O'chirish", callback_data=f"toggle_bot:{bot_id}:off")
-    else:
-        btn = InlineKeyboardButton(text="✅ Yoqish", callback_data=f"toggle_bot:{bot_id}:on")
+    btn = (
+        InlineKeyboardButton(text="🚫 O'chirish", callback_data=f"toggle_bot:{bot_id}:off")
+        if is_active
+        else InlineKeyboardButton(text="✅ Yoqish", callback_data=f"toggle_bot:{bot_id}:on")
+    )
     return InlineKeyboardMarkup(inline_keyboard=[[btn]])
 
 
-# --- Globals ---
 master_bot: Optional[Bot] = None
 master_dp = Dispatcher(storage=MemoryStorage())
 child_router = Router()
@@ -125,10 +122,6 @@ def is_super_admin(user_id: Optional[int]) -> bool:
 
 
 def parse_channel_link(raw: str) -> Tuple[str, str]:
-    """
-    Qabul qiladi: https://t.me/channel, t.me/channel, @channel
-    Qaytaradi: (chat_ref_for_api, normalized_url)
-    """
     s = raw.strip()
     if s.startswith("@"):
         uname = s[1:].strip()
@@ -140,10 +133,9 @@ def parse_channel_link(raw: str) -> Tuple[str, str]:
     raise ValueError("Faqat ochiq kanal silkasi (@username yoki https://t.me/username) kiriting.")
 
 
-# --- Database Helpers ---
 async def init_db_pool() -> Optional[asyncpg.Pool]:
     if not DATABASE_URL:
-        logger.warning("DATABASE_URL kiritilmagan — baza ulanmasdan davom etiladi.")
+        logger.warning("DATABASE_URL kiritilmagan")
         return None
 
     dsn = DATABASE_URL
@@ -152,13 +144,7 @@ async def init_db_pool() -> Optional[asyncpg.Pool]:
 
     ssl_arg = "require" if "sslmode=" not in dsn and "neon.tech" in dsn else None
     try:
-        pool = await asyncpg.create_pool(
-            dsn=dsn,
-            min_size=1,
-            max_size=5,
-            ssl=ssl_arg,
-            command_timeout=30,
-        )
+        pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=5, ssl=ssl_arg, command_timeout=30)
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -220,10 +206,10 @@ async def init_db_pool() -> Optional[asyncpg.Pool]:
                 );
                 """
             )
-        logger.info("PostgreSQL pool ulandi va jadvallar tayyor.")
+        logger.info("PostgreSQL pool tayyor")
         return pool
     except Exception as exc:
-        logger.exception("PostgreSQL ulanishida xato: %s", exc)
+        logger.exception("PostgreSQL xato: %s", exc)
         return None
 
 
@@ -260,21 +246,17 @@ async def check_user_subscribed(bot: Bot, bot_id: int, user_id: int) -> Tuple[bo
             member = await bot.get_chat_member(chat_id=ch["chat_ref"], user_id=user_id)
             if member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
                 missing.append(ch)
-        except Exception as exc:
-            logger.warning("Kanal obunasini tekshirishda xato (%s): %s", ch["chat_ref"], exc)
+        except Exception:
             missing.append(ch)
-
     return len(missing) == 0, missing
 
 
-# --- Master Bot Handlers ---
 @master_dp.message(CommandStart())
 async def m_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     u = message.from_user
     if not u:
         return
-
     if db_pool:
         try:
             async with db_pool.acquire() as conn:
@@ -283,16 +265,14 @@ async def m_start(message: Message, state: FSMContext) -> None:
                     INSERT INTO constructor_users (user_id, username, full_name)
                     VALUES ($1, $2, $3)
                     ON CONFLICT (user_id) DO UPDATE
-                    SET username = EXCLUDED.username,
-                        full_name = EXCLUDED.full_name
+                    SET username = EXCLUDED.username, full_name = EXCLUDED.full_name
                     """,
                     u.id,
                     u.username or "",
                     u.full_name or "",
                 )
         except Exception as exc:
-            logger.exception("constructor_users yozishda xato: %s", exc)
-
+            logger.exception("constructor_users xato: %s", exc)
     await message.answer(
         "Assalomu alaykum! Kino bot konstruktoriga xush kelibsiz.\nBo'limni tanlang:",
         reply_markup=master_menu_kb(u.id),
@@ -308,6 +288,7 @@ async def m_back_menu(message: Message, state: FSMContext) -> None:
 
 @master_dp.message(Command("admin"))
 @master_dp.message(F.text == "👑 Super Admin")
+@master_dp.message(F.text == "📊 Statistika")
 async def m_super_admin(message: Message) -> None:
     u = message.from_user
     if not is_super_admin(u.id if u else None):
@@ -323,25 +304,16 @@ async def m_super_admin(message: Message) -> None:
 
     await message.answer(
         f"👑 <b>Super Admin panel</b>\n"
-        f"👤 Konstruktor foydalanuvchilari: <b>{users_cnt}</b>\n"
-        f"🤖 Faol kino botlar: <b>{bots_cnt}</b> / {total_bots}",
+        f"👤 Foydalanuvchilar: <b>{users_cnt}</b>\n"
+        f"🤖 Faol botlar: <b>{bots_cnt}</b> / {total_bots}",
         reply_markup=super_admin_kb(),
     )
-
-
-@master_dp.message(F.text == "📊 Statistika")
-async def m_stats(message: Message) -> None:
-    await m_super_admin(message)
 
 
 @master_dp.message(F.text == "🤖 Botlar ro'yxati")
 async def m_admin_bots_list(message: Message) -> None:
     u = message.from_user
-    if not is_super_admin(u.id if u else None):
-        await message.answer("❌ Siz Super Admin emassiz.")
-        return
-    if not db_pool:
-        await message.answer("⚠️ Baza ulanmagan.")
+    if not is_super_admin(u.id if u else None) or not db_pool:
         return
 
     async with db_pool.acquire() as conn:
@@ -355,9 +327,8 @@ async def m_admin_bots_list(message: Message) -> None:
             LIMIT 25
             """
         )
-
     if not rows:
-        await message.answer("Hozircha ulangan kino botlar yo'q.")
+        await message.answer("Hozircha ulangan botlar yo'q.")
         return
 
     for r in rows:
@@ -377,11 +348,8 @@ async def m_admin_bots_list(message: Message) -> None:
 @master_dp.callback_query(F.data.startswith("toggle_bot:"))
 async def cb_toggle_bot(callback: CallbackQuery) -> None:
     u = callback.from_user
-    if not is_super_admin(u.id if u else None):
+    if not is_super_admin(u.id if u else None) or not db_pool or not callback.data:
         await callback.answer("Ruxsat yo'q", show_alert=True)
-        return
-    if not db_pool or not callback.data:
-        await callback.answer("Baza ulanmagan", show_alert=True)
         return
 
     _, raw_id, action = callback.data.split(":", 2)
@@ -437,9 +405,7 @@ async def m_create_bot_receive_token(message: Message, state: FSMContext) -> Non
     try:
         me = await temp_bot.get_me()
     except Exception as exc:
-        await message.answer(
-            f"❌ Token yaroqsiz yoki Telegram rad etdi: <code>{exc}</code>\nQaytadan yuboring:"
-        )
+        await message.answer(f"❌ Token xatosi: <code>{exc}</code>\nQaytadan yuboring:")
         return
     finally:
         await temp_bot.session.close()
@@ -451,9 +417,8 @@ async def m_create_bot_receive_token(message: Message, state: FSMContext) -> Non
     )
     await state.set_state(CreateBotState.waiting_for_admin_id)
     await message.answer(
-        f"✅ Token tasdiqlandi: <b>@{me.username}</b>\n\n"
-        f"Endi shu kino botning <b>Admin ID</b> sini yuboring "
-        f"(o'zingizni admin qilish uchun <code>{u.id}</code> yuboring):"
+        f"✅ Token tasdiqlandi: <b>@{me.username}</b>\n"
+        f"Endi shu botning <b>Admin ID</b> sini yuboring (masalan: <code>{u.id}</code>):"
     )
 
 
@@ -462,7 +427,7 @@ async def m_create_bot_finish(message: Message, state: FSMContext) -> None:
     u = message.from_user
     raw_id = (message.text or "").strip()
     if not u or not raw_id.isdigit():
-        await message.answer("❌ Admin ID faqat raqamlardan iborat bo'lsin. Qaytadan yuboring:")
+        await message.answer("❌ Admin ID faqat raqam bo'lsin:")
         return
 
     admin_id = int(raw_id)
@@ -470,10 +435,8 @@ async def m_create_bot_finish(message: Message, state: FSMContext) -> None:
     bot_id = data.get("pending_bot_id")
     token = data.get("pending_bot_token")
     username = data.get("pending_bot_username", "")
-
     if not bot_id or not token:
         await state.clear()
-        await message.answer("❌ Sessiya eskirgan. Qaytadan <b>➕ Kino bot yaratish</b> bosing.")
         return
 
     if db_pool:
@@ -504,7 +467,7 @@ async def m_create_bot_finish(message: Message, state: FSMContext) -> None:
     )
     await state.clear()
     await message.answer(
-        f"✅ <b>@{username}</b> kino boti ishga tushirildi!\n👤 Admin ID: <code>{admin_id}</code>",
+        f"✅ <b>@{username}</b> ishga tushirildi!\n👤 Admin ID: <code>{admin_id}</code>",
         reply_markup=master_menu_kb(u.id),
     )
 
@@ -516,38 +479,29 @@ async def m_my_bots(message: Message) -> None:
         return
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            """
-            SELECT bot_username, bot_admin_id, is_active
-            FROM bots
-            WHERE created_by_id = $1 OR bot_admin_id = $1
-            ORDER BY created_at DESC
-            """,
+            "SELECT bot_username, bot_admin_id, is_active FROM bots WHERE created_by_id = $1 OR bot_admin_id = $1 ORDER BY created_at DESC",
             u.id,
         )
     if not rows:
-        await message.answer("Sizda hali kino botlar yo'q.")
+        await message.answer("Sizda hali botlar yo'q.")
         return
     text = "🤖 <b>Sizning botlaringiz:</b>\n" + "\n".join(
-        f"• @{r['bot_username']} (admin: <code>{r['bot_admin_id']}</code>, "
-        f"{'faol' if r['is_active'] else 'o‘chirilgan'})"
+        f"• @{r['bot_username']} (admin: <code>{r['bot_admin_id']}</code>, {'faol' if r['is_active'] else 'o‘chirilgan'})"
         for r in rows
     )
     await message.answer(text)
 
 
-# --- Child Bot Handlers ---
 @child_router.message(CommandStart())
 async def child_start(message: Message, bot: Bot, state: FSMContext) -> None:
     await state.clear()
     u = message.from_user
     if not u:
         return
-
     bot_info = await get_bot_by_id(bot.id)
     if not bot_info or not bot_info.get("is_active"):
         await message.answer("Bu bot o'chirilgan yoki faol emas.")
         return
-
     if db_pool:
         async with db_pool.acquire() as conn:
             await conn.execute(
@@ -555,18 +509,12 @@ async def child_start(message: Message, bot: Bot, state: FSMContext) -> None:
                 bot.id,
                 u.id,
             )
-
     if u.id == bot_info["bot_admin_id"]:
-        await message.answer(
-            "👑 <b>Admin panel</b>\nKerakli bo'limni tanlang:",
-            reply_markup=child_admin_kb(),
-        )
+        await message.answer("👑 <b>Admin panel</b>", reply_markup=child_admin_kb())
         return
+    await message.answer("🎬 <b>Kino botga xush kelibsiz!</b>\nKino kodini yuboring:")
 
-    await message.answer("🎬 <b>Kino botga xush kelibsiz!</b>\nKino ko'rish uchun kodini yuboring:")
 
-
-# 1) Kino qo'shish: Nomi -> Kodi -> Fayl
 @child_router.message(F.text == "🎬 Kino qo'shish")
 async def child_add_movie_start(message: Message, bot: Bot, state: FSMContext) -> None:
     u = message.from_user
@@ -577,4 +525,345 @@ async def child_add_movie_start(message: Message, bot: Bot, state: FSMContext) -
     await message.answer("1/3. Kino <b>nomini</b> yuboring:")
 
 
-@child_router.message(AddMovieState.waiting_fo
+@child_router.message(AddMovieState.waiting_for_title)
+async def child_add_movie_title(message: Message, state: FSMContext) -> None:
+    title = (message.text or "").strip()
+    if not title:
+        await message.answer("❌ Nom bo'sh bo'lmasin:")
+        return
+    await state.update_data(title=title)
+    await state.set_state(AddMovieState.waiting_for_code)
+    await message.answer("2/3. Kino <b>kodini</b> yuboring:")
+
+
+@child_router.message(AddMovieState.waiting_for_code)
+async def child_add_movie_code(message: Message, state: FSMContext) -> None:
+    code = (message.text or "").strip()
+    if not code:
+        await message.answer("❌ Kod bo'sh bo'lmasin:")
+        return
+    await state.update_data(code=code)
+    await state.set_state(AddMovieState.waiting_for_file)
+    await message.answer("3/3. Kino <b>faylini</b> (video yoki document) yuboring:")
+
+
+@child_router.message(AddMovieState.waiting_for_file)
+async def child_add_movie_file(message: Message, bot: Bot, state: FSMContext) -> None:
+    file_id = None
+    media_type = "video"
+    if message.video:
+        file_id = message.video.file_id
+    elif message.document:
+        file_id = message.document.file_id
+        media_type = "document"
+    if not file_id:
+        await message.answer("❌ Video yoki document fayl yuboring:")
+        return
+
+    data = await state.get_data()
+    title = data["title"
+    code = data["code"]
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO movies (bot_id, code, title, file_id, media_type, caption)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (bot_id, code) DO UPDATE
+                SET title = EXCLUDED.title, file_id = EXCLUDED.file_id, media_type = EXCLUDED.media_type
+                """,
+                bot.id,
+                code,
+                title,
+                file_id,
+                media_type,
+                message.caption or "",
+            )
+    await state.clear()
+    await message.answer(f"✅ Saqlandi!\n🎬 <b>{title}</b>\n🔑 Kod: <code>{code}</code>", reply_markup=child_admin_kb())
+
+
+@child_router.message(F.text == "🗑 Kino o'chirish")
+async def child_del_movie_start(message: Message, bot: Bot, state: FSMContext) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    await state.set_state(DeleteMovieState.waiting_for_code)
+    await message.answer("O'chiriladigan kino <b>kodini</b> yuboring:")
+
+
+@child_router.message(DeleteMovieState.waiting_for_code)
+async def child_del_movie_finish(message: Message, bot: Bot, state: FSMContext) -> None:
+    code = (message.text or "").strip()
+    deleted = 0
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            res = await conn.execute("DELETE FROM movies WHERE bot_id = $1 AND code = $2", bot.id, code)
+            deleted = int(res.split()[-1]) if res and res.split()[-1].isdigit() else 0
+    await state.clear()
+    await message.answer("🗑 O'chirildi." if deleted else "❌ Topilmadi.", reply_markup=child_admin_kb())
+
+
+@child_router.message(F.text == "📢 Kanal qo'shish")
+async def child_add_channel_start(message: Message, bot: Bot, state: FSMContext) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    await state.set_state(AddChannelState.waiting_for_link)
+    await message.answer("Faqat <b>kanal silkasini</b> yuboring (masalan: <code>https://t.me/my_kanal</code>):")
+
+
+@child_router.message(AddChannelState.waiting_for_link)
+async def child_add_channel_finish(message: Message, bot: Bot, state: FSMContext) -> None:
+    try:
+        chat_ref, url = parse_channel_link(message.text or "")
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO channels (bot_id, chat_ref, url) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                bot.id,
+                chat_ref,
+                url,
+            )
+    await state.clear()
+    await message.answer(f"✅ Kanal qo'shildi: {url}", reply_markup=child_admin_kb())
+
+
+@child_router.message(F.text == "❌ Kanal o'chirish")
+async def child_del_channel_start(message: Message, bot: Bot, state: FSMContext) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    await state.set_state(DeleteChannelState.waiting_for_link)
+    await message.answer("O'chiriladigan <b>kanal silkasini</b> yuboring:")
+
+
+@child_router.message(DeleteChannelState.waiting_for_link)
+async def child_del_channel_finish(message: Message, bot: Bot, state: FSMContext) -> None:
+    try:
+        _, url = parse_channel_link(message.text or "")
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+    deleted = 0
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            res = await conn.execute("DELETE FROM channels WHERE bot_id = $1 AND url = $2", bot.id, url)
+            deleted = int(res.split()[-1]) if res and res.split()[-1].isdigit() else 0
+    await state.clear()
+    await message.answer("❌ Kanal o'chirildi." if deleted else "❌ Topilmadi.", reply_markup=child_admin_kb())
+
+
+@child_router.message(F.text == "📜 Kanallar ro'yxati")
+async def child_channels_list(message: Message, bot: Bot) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    channels = await get_bot_channels(bot.id)
+    if not channels:
+        await message.answer("Kanallar yo'q.")
+        return
+    await message.answer("📜 <b>Kanallar:</b>\n" + "\n".join(f"• {c['url']}" for c in channels))
+
+
+@child_router.message(F.text == "📊 Statistika")
+async def child_stats(message: Message, bot: Bot) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    users_cnt = movies_cnt = downloads_cnt = 0
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            users_cnt = await conn.fetchval("SELECT COUNT(*) FROM bot_users WHERE bot_id = $1", bot.id) or 0
+            movies_cnt = await conn.fetchval("SELECT COUNT(*) FROM movies WHERE bot_id = $1", bot.id) or 0
+            downloads_cnt = await conn.fetchval("SELECT COALESCE(SUM(downloads), 0) FROM movies WHERE bot_id = $1", bot.id) or 0
+    await message.answer(
+        f"📊 <b>Statistika:</b>\n"
+        f"👥 Foydalanuvchilar: <b>{users_cnt} ta</b>\n"
+        f"🎬 Kinolar soni: <b>{movies_cnt} ta</b>\n"
+        f"📥 Yuklashlar: <b>{downloads_cnt} ta</b>"
+    )
+
+
+@child_router.message(F.text == "✉️ Xabar yuborish")
+async def child_broadcast_start(message: Message, bot: Bot, state: FSMContext) -> None:
+    u = message.from_user
+    bot_info = await get_bot_by_id(bot.id)
+    if not u or not bot_info or u.id != bot_info["bot_admin_id"]:
+        return
+    await state.set_state(BroadcastState.waiting_for_message)
+    await message.answer("Yuboriladigan xabarni kiriting:")
+
+
+@child_router.message(BroadcastState.waiting_for_message)
+async def child_broadcast_send(message: Message, bot: Bot, state: FSMContext) -> None:
+    sent = 0
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch("SELECT user_id FROM bot_users WHERE bot_id = $1", bot.id)
+        for r in rows:
+            try:
+                await bot.copy_message(chat_id=r["user_id"], from_chat_id=message.chat.id, message_id=message.message_id)
+                sent += 1
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+    await state.clear()
+    await message.answer(f"✅ {sent} ta foydalanuvchiga yuborildi.", reply_markup=child_admin_kb())
+
+
+@child_router.message(F.text)
+async def child_search_movie(message: Message, bot: Bot) -> None:
+    u = message.from_user
+    code = (message.text or "").strip()
+    if not u or not code or not db_pool:
+        return
+    bot_info = await get_bot_by_id(bot.id)
+    if not bot_info or not bot_info.get("is_active"):
+        await message.answer("Bu bot o'chirilgan yoki faol emas.")
+        return
+
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO bot_users (bot_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            bot.id,
+            u.id,
+        )
+
+    ok, missing = await check_user_subscribed(bot, bot.id, u.id)
+    if not ok:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=f"📢 Kanal {i+1}", url=ch["url"])] for i, ch in enumerate(missing)]
+        )
+        await message.answer("❌ Kino olish uchun kanallarga obuna bo'ling:", reply_markup=kb)
+        return
+
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE movies SET downloads = downloads + 1
+            WHERE bot_id = $1 AND code = $2
+            RETURNING title, file_id, media_type, downloads
+            """,
+            bot.id,
+            code,
+        )
+    if not row:
+        await message.answer("❌ Bunday kodli kino topilmadi.")
+        return
+
+    caption = f"🎬 <b>{row['title']}</b>\n🔑 Kod: <code>{code}</code>\n📥 Yuklash: {row['downloads']}"
+    if row["media_type"] == "document":
+        await message.answer_document(document=row["file_id"], caption=caption)
+    else:
+        await message.answer_video(video=row["file_id"], caption=caption)
+
+
+async def register_child_bot(bot_id: int, token: str, admin_id: int, bot_username: str = "", set_webhook: bool = False) -> None:
+    old = child_bots.get(bot_id)
+    if old:
+        await old[0].session.close()
+    c_bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    c_dp = Dispatcher(storage=MemoryStorage())
+    c_dp.include_router(child_router)
+    child_bots[bot_id] = (c_bot, c_dp, admin_id)
+    if set_webhook and WEBHOOK_HOST:
+        url = f"{WEBHOOK_HOST}{CHILD_WEBHOOK_PREFIX}{bot_id}"
+        await c_bot.set_webhook(url)
+
+
+async def unregister_child_bot(bot_id: int, delete_webhook: bool = False) -> None:
+    entry = child_bots.pop(bot_id, None)
+    if entry:
+        c_bot = entry[0]
+        if delete_webhook:
+            try:
+                await c_bot.delete_webhook(drop_pending_updates=False)
+            except Exception:
+                pass
+        try:
+            await c_bot.session.close()
+        except Exception:
+            pass
+
+
+async def handle_master_webhook(request: web.Request) -> web.Response:
+    if not master_bot:
+        return web.Response(status=503, text="not ready")
+    data = await request.json()
+    await master_dp.feed_raw_update(master_bot, data)
+    return web.Response(text="ok")
+
+
+async def handle_child_webhook(request: web.Request) -> web.Response:
+    try:
+        bot_id = int(request.match_info.get("bot_id", ""))
+    except ValueError:
+        return web.Response(status=400, text="invalid bot_id")
+    entry = child_bots.get(bot_id)
+    if not entry:
+        return web.Response(status=404, text="not found")
+    c_bot, c_dp, _ = entry
+    data = await request.json()
+    await c_dp.feed_raw_update(c_bot, data)
+    return web.Response(text="ok")
+
+
+async def healthcheck(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def on_startup(app: web.Application) -> None:
+    global master_bot, db_pool
+    if not MASTER_BOT_TOKEN:
+        raise RuntimeError("MASTER_BOT_TOKEN kiritilmagan!")
+    master_bot = Bot(token=MASTER_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    db_pool = await init_db_pool()
+    if WEBHOOK_HOST:
+        await master_bot.set_webhook(f"{WEBHOOK_HOST}{MASTER_WEBHOOK_PATH}")
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch("SELECT bot_id, bot_token, bot_username, bot_admin_id FROM bots WHERE is_active = TRUE")
+        for r in rows:
+            try:
+                await register_child_bot(
+                    bot_id=r["bot_id"],
+                    token=r["bot_token"],
+                    admin_id=r["bot_admin_id"],
+                    bot_username=r["bot_username"] or "",
+                    set_webhook=bool(WEBHOOK_HOST),
+                )
+            except Exception as exc:
+                logger.exception("Child bot %s tiklashda xato: %s", r["bot_id"], exc)
+
+
+async def on_shutdown(app: web.Application) -> None:
+    for bot_id in list(child_bots.keys()):
+        await unregister_child_bot(bot_id=bot_id, delete_webhook=False)
+    if master_bot:
+        await master_bot.session.close()
+    if db_pool:
+        await db_pool.close()
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", healthcheck)
+    app.router.add_get("/health", healthcheck)
+    app.router.add_post(MASTER_WEBHOOK_PATH, handle_master_webhook)
+    app.router.add_post(f"{CHILD_WEBHOOK_PREFIX}{{bot_id}}", handle_child_webhook)
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(create_app(), host="0.0.0.0", port=PORT)
