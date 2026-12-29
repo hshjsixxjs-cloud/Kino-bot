@@ -547,11 +547,11 @@ def build_child_router() -> Router:
         await state.update_data(title=title)
         await state.set_state(AddMovieState.waiting_for_code)
         await message.answer("2/3. Kino <b>kodini</b> yuboring:")
+
     @router.message(AddMovieState.waiting_for_code)
-        @router.message(AddMovieState.waiting_for_code)
     async def child_add_movie_code(message: Message, state: FSMContext) -> None:
         code = (message.text or "").strip()
-        if not code
+        if not code:
             await message.answer("❌ Kod bo'sh bo'lmasin:")
             return
         await state.update_data(code=code)
@@ -976,7 +976,8 @@ async def on_startup(app: web.Application) -> None:
                         set_webhook=bool(WEBHOOK_HOST),
                     )
                 except Exception as exc:
-                    logger.exception("Child bot %s tiklashda xato: %s", r["bot_id"],
+                    logger.exception("Child bot %s tiklashda xato: %s", r["bot_id"], exc)
+
         await asyncio.gather(*(restore_one(r) for r in rows))
 
     app["watchdog_task"] = asyncio.create_task(child_webhook_watchdog(app))
