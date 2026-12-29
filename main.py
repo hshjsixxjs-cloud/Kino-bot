@@ -32,6 +32,10 @@ PORT = int((os.getenv("PORT") or "10000").strip())
 WEBHOOK_HOST = (os.getenv("WEBHOOK_HOST") or "").strip().rstrip("/")
 MASTER_BOT_TOKEN = (os.getenv("MASTER_BOT_TOKEN") or "").strip()
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or "qodirov_7o7").lstrip("@").strip()
+ADMIN_CONTACT_URL = (
+    os.getenv("ADMIN_CONTACT_URL") or f"https://t.me/{ADMIN_USERNAME}"
+).strip()
 
 raw_super_admin = (os.getenv("SUPER_ADMIN_ID") or "0").strip()
 try:
@@ -96,10 +100,19 @@ class BroadcastState(StatesGroup):
 def master_menu_kb(user_id: int) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text="➕ Kino bot yaratish"), KeyboardButton(text="🤖 Botlarim")],
+        [KeyboardButton(text="📩 Admin bilan bog'lanish")],
     ]
     if SUPER_ADMIN_ID and user_id == SUPER_ADMIN_ID:
         rows.append([KeyboardButton(text="👑 Super Admin")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def admin_contact_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📩 Admin bilan bog'lanish", url=ADMIN_CONTACT_URL)]
+        ]
+    )
 
 
 def super_admin_kb() -> ReplyKeyboardMarkup:
@@ -124,6 +137,17 @@ def child_admin_kb() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def child_sub_kb(channels: List[Dict[str, Any]], code: str = "start") -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"📢 Kanal {i + 1}", url=ch["url"])]
+        for i, ch in enumerate(channels)
+    ]
+    rows.append(
+        [InlineKeyboardButton(text="✅ Tekshirish", callback_data=f"child_check_sub:{code}")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def bot_toggle_kb(bot_id: int, is_active: bool) -> InlineKeyboardMarkup:
@@ -376,6 +400,39 @@ async def check_user_subscribed(
     return len(missing) == 0, missing
 
 
+async def send_movie_by_code(message_target: Message, bot_id: int, code: str) -> None:
+    if not db_pool:
+        await message_target.answer("❌ Bunday kodli kino topilmadi.")
+        return
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE movies SET downloads = downloads + 1
+            WHERE bot_id = $1 AND code = $2
+            RETURNING title, file_id, media_type, downloads
+            """,
+            bot_id,
+            code,
+        )
+    if not row:
+        await message_target.answer("❌ Bunday kodli kino topilmadi.")
+        return
+
+    caption = (
+        f"🎬 <b>{row['title']}</b>\n🔑 Kod: <code>{code}</code>\n📥 Yuklash: {row['downloads']}"
+    )
+    if row["media_type"] == "document":
+        await message_target.answer_document(document=row["file_id"], caption=caption)
+    elif row["media_type"] == "animation":
+        await message_target.answer_animation(animation=row["file_id"], caption=caption)
+    elif row["media_type"] == "photo":
+        await message_target.answer_photo(photo=row["file_id"], caption=caption)
+    elif row["media_type"] == "audio":
+        await message_target.answer_audio(audio=row["file_id"], caption=caption)
+    else:
+        await message_target.answer_video(video=row["file_id"], caption=caption)
+
+
 @master_dp.message(CommandStart())
 async def m_start(message: Message, state: FSMContext) -> None:
     await state.clear()
@@ -410,6 +467,14 @@ async def m_start(message: Message, state: FSMContext) -> None:
     await message.answer(
         "Assalomu alaykum! Kino bot konstruktoriga xush kelibsiz.\nBo'limni tanlang:",
         reply_markup=master_menu_kb(u.id),
+    )
+
+
+@master_dp.message(F.text == "📩 Admin bilan bog'lanish")
+async def m_admin_contact(message: Message) -> None:
+    await message.answer(
+        f"Admin bilan bog'lanish: @{ADMIN_USERNAME}",
+        reply_markup=admin_contact_kb(),
     )
 
 
@@ -818,20 +883,48 @@ def build_child_router() -> Router:
             if u.id == bot_info["bot_admin_id"]:
                 await message.answer("👑 <b>Admin panel</b>", reply_markup=child_admin_kb())
                 return
+            parts = (message.text or "").split(maxsplit=1)
+            code = parts[1].strip() if len(parts) > 1 else "start"
             ok, missing = await check_user_subscribed(bot, bot.id, u.id)
             if not ok:
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text=f"📢 Kanal {i + 1}", url=ch["url"])]
-                        for i, ch in enumerate(missing)
-                    ]
+                await message.answer(
+                    "❌ Botdan foydalanish uchun kanallarga obuna bo'ling:",
+                    reply_markup=child_sub_kb(missing, code=code),
                 )
-                await message.answer("❌ Botdan foydalanish uchun kanallarga obuna bo'ling:", reply_markup=kb)
                 return
             await message.answer("🎬 <b>Kino botga xush kelibsiz!</b>\nKino kodini yuboring:")
         except Exception as exc:
             logger.exception("child_start xato (%s): %s", bot.id, exc)
             await message.answer("🎬 <b>Kino botga xush kelibsiz!</b>\nKino kodini yuboring:")
+
+    @router.callback_query(F.data.startswith("child_check_sub:"))
+    async def cb_child_check_sub(callback: CallbackQuery, bot: Bot) -> None:
+        u = callback.from_user
+        if not u or not callback.data:
+            return
+        code = callback.data.split(":", 1)[1] or "start"
+        ok, missing = await check_user_subscribed(bot, bot.id, u.id)
+        if not ok:
+            await callback.answer("Hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
+            if callback.message:
+                try:
+                    await callback.message.edit_reply_markup(
+                        reply_markup=child_sub_kb(missing, code=code)
+                    )
+                except Exception:
+                    pass
+            return
+
+        await callback.answer("✅ Obuna tasdiqlandi!")
+        if callback.message:
+            try:
+                await callback.message.delete()
+            except Exception:
+                pass
+            if code == "start":
+                await callback.message.answer("🎬 <b>Kino botga xush kelibsiz!</b>\nKino kodini yuboring:")
+            else:
+                await send_movie_by_code(callback.message, bot.id, code)
 
     @router.message(F.text == "❌ Bekor qilish")
     async def child_cancel(message: Message, bot: Bot, state: FSMContext) -> None:
@@ -986,12 +1079,10 @@ def build_child_router() -> Router:
             media_type = "photo"
         elif message.audio:
             file_id = message.audio.file_id
-            media_type = "audio"
+          media_type = "audio"
 
         if not file_id:
-            await message.answer(
-                "❌ Video, rasm yoki document fayl yuboring:"
-            )
+            await message.answer("❌ Video, rasm yoki document fayl yuboring:")
             return
 
         data = await state.get_data()
@@ -1125,42 +1216,13 @@ def build_child_router() -> Router:
 
             ok, missing = await check_user_subscribed(bot, bot.id, u.id)
             if not ok:
-                kb = InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text=f"📢 Kanal {i + 1}", url=ch["url"])]
-                        for i, ch in enumerate(missing)
-                    ]
+                await message.answer(
+                    "❌ Kino olish uchun kanallarga obuna bo'ling:",
+                    reply_markup=child_sub_kb(missing, code=code),
                 )
-                await message.answer("❌ Kino olish uchun kanallarga obuna bo'ling:", reply_markup=kb)
                 return
 
-            async with db_pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    """
-                    UPDATE movies SET downloads = downloads + 1
-                    WHERE bot_id = $1 AND code = $2
-                    RETURNING title, file_id, media_type, downloads
-                    """,
-                    bot.id,
-                    code,
-                )
-            if not row:
-                await message.answer("❌ Bunday kodli kino topilmadi.")
-                return
-
-            caption = (
-                f"🎬 <b>{row['title']}</b>\n🔑 Kod: <code>{code}</code>\n📥 Yuklash: {row['downloads']}"
-            )
-            if row["media_type"] == "document":
-                await message.answer_document(document=row["file_id"], caption=caption)
-            elif row["media_type"] == "animation":
-                await message.answer_animation(animation=row["file_id"], caption=caption)
-            elif row["media_type"] == "photo":
-                await message.answer_photo(photo=row["file_id"], caption=caption)
-            elif row["media_type"] == "audio":
-                await message.answer_audio(audio=row["file_id"], caption=caption)
-            else:
-                await message.answer_video(video=row["file_id"], caption=caption)
+            await send_movie_by_code(message, bot.id, code)
         except Exception as exc:
             logger.exception("child_search_movie xato (%s): %s", bot.id, exc)
             await message.answer("❌ Bunday kodli kino topilmadi.")
