@@ -561,7 +561,7 @@ async def child_add_movie_file(message: Message, bot: Bot, state: FSMContext) ->
         return
 
     data = await state.get_data()
-    title = data["title"
+    title = data["title"]
     code = data["code"]
     if db_pool:
         async with db_pool.acquire() as conn:
