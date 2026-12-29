@@ -796,14 +796,44 @@ async def register_child_bot(
 ) -> None:
     old = child_bots.get(bot_id)
     if old:
-        await old[0].session.close()
+        try:
+            await old[0].session.close()
+        except Exception:
+            pass
     c_bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     c_dp = Dispatcher(storage=MemoryStorage())
     c_dp.include_router(build_child_router())
     child_bots[bot_id] = (c_bot, c_dp, admin_id)
     if set_webhook and WEBHOOK_HOST:
         url = f"{WEBHOOK_HOST}{CHILD_WEBHOOK_PREFIX}{bot_id}"
-        await c_bot.set_webhook(url)
+        try:
+            await c_bot.set_webhook(url, drop_pending_updates=False)
+            logger.info("Child webhook o'rnatildi: @%s -> %s", bot_username, url)
+        except Exception as exc:
+            logger.warning("Child webhook o'rnatilmadi (%s): %s", bot_id, exc)
+
+
+async def ensure_child_registered(bot_id: int) -> Optional[Tuple[Bot, Dispatcher, int]]:
+    entry = child_bots.get(bot_id)
+    if entry:
+        return entry
+    if not db_pool:
+        return None
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT bot_id, bot_token, bot_username, bot_admin_id, is_active FROM bots WHERE bot_id = $1",
+            bot_id,
+        )
+    if not row or not row["is_active"]:
+        return None
+    await register_child_bot(
+        bot_id=row["bot_id"],
+        token=row["bot_token"],
+        admin_id=row["bot_admin_id"],
+        bot_username=row["bot_username"] or "",
+        set_webhook=False,
+    )
+    return child_bots.get(bot_id)
 
 
 async def unregister_child_bot(bot_id: int, delete_webhook: bool = False) -> None:
@@ -834,13 +864,48 @@ async def handle_child_webhook(request: web.Request) -> web.Response:
         bot_id = int(request.match_info.get("bot_id", ""))
     except ValueError:
         return web.Response(status=400, text="invalid bot_id")
-    entry = child_bots.get(bot_id)
+    entry = await ensure_child_registered(bot_id)
     if not entry:
         return web.Response(status=404, text="not found")
     c_bot, c_dp, _ = entry
     data = await request.json()
     await c_dp.feed_raw_update(c_bot, data)
     return web.Response(text="ok")
+
+
+async def child_webhook_watchdog(app: web.Application) -> None:
+    sem = asyncio.Semaphore(5)
+    while True:
+        await asyncio.sleep(600)
+        if not WEBHOOK_HOST or not db_pool:
+            continue
+        try:
+            async with db_pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT bot_id, bot_token, bot_username, bot_admin_id FROM bots WHERE is_active = TRUE"
+                )
+
+            async def check_one(r: Any) -> None:
+                async with sem:
+                    bot_id = r["bot_id"]
+                    expected_url = f"{WEBHOOK_HOST}{CHILD_WEBHOOK_PREFIX}{bot_id}"
+                    entry = await ensure_child_registered(bot_id)
+                    if not entry:
+                        return
+                    c_bot = entry[0]
+                    try:
+                        info = await c_bot.get_webhook_info()
+                        if info.url != expected_url:
+                            await c_bot.set_webhook(expected_url, drop_pending_updates=False)
+                            logger.info("Watchdog webhook tikladi: %s", bot_id)
+                    except Exception as exc:
+                        logger.warning("Watchdog xato (%s): %s", bot_id, exc)
+
+            await asyncio.gather(*(check_one(r) for r in rows))
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Watchdog sikl xatosi: %s", exc)
 
 
 async def healthcheck(request: web.Request) -> web.Response:
@@ -862,20 +927,34 @@ async def on_startup(app: web.Application) -> None:
             rows = await conn.fetch(
                 "SELECT bot_id, bot_token, bot_username, bot_admin_id FROM bots WHERE is_active = TRUE"
             )
-        for r in rows:
-            try:
-                await register_child_bot(
-                    bot_id=r["bot_id"],
-                    token=r["bot_token"],
-                    admin_id=r["bot_admin_id"],
-                    bot_username=r["bot_username"] or "",
-                    set_webhook=bool(WEBHOOK_HOST),
-                )
-            except Exception as exc:
-                logger.exception("Child bot %s tiklashda xato: %s", r["bot_id"], exc)
+        sem = asyncio.Semaphore(5)
+
+        async def restore_one(r: Any) -> None:
+            async with sem:
+                try:
+                    await register_child_bot(
+                        bot_id=r["bot_id"],
+                        token=r["bot_token"],
+                        admin_id=r["bot_admin_id"],
+                        bot_username=r["bot_username"] or "",
+                        set_webhook=bool(WEBHOOK_HOST),
+                    )
+                except Exception as exc:
+                    logger.exception("Child bot %s tiklashda xato: %s", r["bot_id"], exc)
+
+        await asyncio.gather(*(restore_one(r) for r in rows))
+
+    app["watchdog_task"] = asyncio.create_task(child_webhook_watchdog(app))
 
 
 async def on_shutdown(app: web.Application) -> None:
+    task = app.get("watchdog_task")
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
     for bot_id in list(child_bots.keys()):
         await unregister_child_bot(bot_id=bot_id, delete_webhook=False)
     if master_bot:
