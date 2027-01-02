@@ -2,12 +2,14 @@ import asyncio
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -45,6 +47,7 @@ except ValueError:
 
 MASTER_WEBHOOK_PATH = "/webhook/master"
 CHILD_WEBHOOK_PREFIX = "/webhook/child/"
+TZ_UZ = timezone(timedelta(hours=5))
 
 MENU_BUTTONS = {
     "🎬 Kino qo'shish",
@@ -150,13 +153,33 @@ def child_sub_kb(channels: List[Dict[str, Any]], code: str = "start") -> InlineK
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def bot_toggle_kb(bot_id: int, is_active: bool) -> InlineKeyboardMarkup:
-    btn = (
+def bot_admin_card_kb(bot_id: int, is_active: bool) -> InlineKeyboardMarkup:
+    toggle_btn = (
         InlineKeyboardButton(text="🚫 O'chirish", callback_data=f"toggle_bot:{bot_id}:off")
         if is_active
         else InlineKeyboardButton(text="✅ Yoqish", callback_data=f"toggle_bot:{bot_id}:on")
     )
-    return InlineKeyboardMarkup(inline_keyboard=[[btn]])
+    purge_btn = InlineKeyboardButton(
+        text="🗑 Butunlay o'chirish", callback_data=f"sa_purge_ask:{bot_id}"
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[[toggle_btn], [purge_btn]])
+
+
+def confirm_purge_kb(bot_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Ha, uzib butunlay o'chir",
+                    callback_data=f"sa_purge_yes:{bot_id}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Bekor qilish",
+                    callback_data=f"sa_purge_no:{bot_id}",
+                ),
+            ]
+        ]
+    )
 
 
 master_bot: Optional[Bot] = None
@@ -167,6 +190,31 @@ db_pool: Optional[asyncpg.Pool] = None
 
 def is_super_admin(user_id: Optional[int]) -> bool:
     return bool(user_id and SUPER_ADMIN_ID and user_id == SUPER_ADMIN_ID)
+
+
+def format_uz_time(dt: Any) -> str:
+    if not dt:
+        return "noma'lum"
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt)
+        except ValueError:
+            return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(TZ_UZ).strftime("%Y-%m-%d %H:%M")
+
+
+def format_user_label(user_id: Any, username: Optional[str], full_name: Optional[str]) -> str:
+    uname = (username or "").strip().lstrip("@")
+    name = (full_name or "").strip()
+    if uname and name:
+        return f"<code>{user_id}</code> ({name}, @{uname})"
+    if uname:
+        return f"<code>{user_id}</code> (@{uname})"
+    if name:
+        return f"<code>{user_id}</code> ({name})"
+    return f"<code>{user_id}</code> (ismi/username yo'q)"
 
 
 def parse_channel_link(raw: str) -> Tuple[str, str]:
@@ -231,6 +279,9 @@ async def init_db_pool() -> Optional[asyncpg.Pool]:
                 """
             )
             await conn.execute("ALTER TABLE bots ADD COLUMN IF NOT EXISTS created_by_id BIGINT;")
+            await conn.execute(
+                "ALTER TABLE bots ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();"
+            )
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS bot_users (
@@ -338,7 +389,8 @@ async def check_master_subscribed(user_id: int) -> Tuple[bool, List[Dict[str, An
             member = await master_bot.get_chat_member(chat_id=ch["chat_ref"], user_id=user_id)
             if member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
                 missing.append(ch)
-        except Exception:
+        except Exception as exc:
+            logger.warning("master get_chat_member xato (%s): %s", ch["chat_ref"], exc)
             missing.append(ch)
     return len(missing) == 0, missing
 
@@ -395,7 +447,8 @@ async def check_user_subscribed(
             member = await bot.get_chat_member(chat_id=ch["chat_ref"], user_id=user_id)
             if member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
                 missing.append(ch)
-        except Exception:
+        except Exception as exc:
+            logger.warning("child get_chat_member xato (%s): %s", ch["chat_ref"], exc)
             missing.append(ch)
     return len(missing) == 0, missing
 
@@ -431,6 +484,40 @@ async def send_movie_by_code(message_target: Message, bot_id: int, code: str) ->
         await message_target.answer_audio(audio=row["file_id"], caption=caption)
     else:
         await message_target.answer_video(video=row["file_id"], caption=caption)
+
+
+async def purge_bot_completely(bot_id: int, token: Optional[str] = None) -> None:
+    entry = child_bots.pop(bot_id, None)
+    if entry:
+        c_bot = entry[0]
+        try:
+            await c_bot.delete_webhook(drop_pending_updates=True)
+        except TelegramAPIError as exc:
+            logger.warning("Purge delete_webhook xato (%s): %s", bot_id, exc)
+        try:
+            await c_bot.session.close()
+        except Exception:
+            pass
+    elif token:
+        tmp_bot = Bot(token=token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        try:
+            await tmp_bot.delete_webhook(drop_pending_updates=True)
+        except TelegramAPIError:
+            pass
+        finally:
+            try:
+                await tmp_bot.session.close()
+            except Exception:
+                pass
+
+    if db_pool:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                for tbl in ("movies", "channels", "bot_users"):
+                    exists = await conn.fetchval("SELECT to_regclass($1)", f"public.{tbl}")
+                    if exists:
+                        await conn.execute(f"DELETE FROM {tbl} WHERE bot_id = $1", bot_id)
+                await conn.execute("DELETE FROM bots WHERE bot_id = $1", bot_id)
 
 
 @master_dp.message(CommandStart())
@@ -483,14 +570,19 @@ async def cb_master_check_sub(callback: CallbackQuery) -> None:
     u = callback.from_user
     if not u:
         return
-    ok, _ = await check_master_subscribed(u.id)
+    ok, missing = await check_master_subscribed(u.id)
     if not ok:
         await callback.answer("Hali barcha kanalga obuna bo'lmadingiz!", show_alert=True)
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=master_sub_kb(missing))
+            except TelegramAPIError:
+                pass
         return
     if callback.message:
         try:
             await callback.message.edit_text("✅ Obuna tasdiqlandi!")
-        except Exception:
+        except TelegramAPIError:
             pass
         await callback.message.answer("Asosiy menyu:", reply_markup=master_menu_kb(u.id))
     await callback.answer()
@@ -639,7 +731,9 @@ async def m_list_subs(message: Message, state: FSMContext) -> None:
     if not channels:
         await message.answer("Majburiy obuna kanallari yo'q.")
         return
-    await message.answer("📜 <b>Master majburiy obunalar:</b>\n" + "\n".join(f"• {c['url']}" for c in channels))
+    await message.answer(
+        "📜 <b>Master majburiy obunalar:</b>\n" + "\n".join(f"• {c['url']}" for c in channels)
+    )
 
 
 @master_dp.message(F.text == "🤖 Botlar ro'yxati")
@@ -653,11 +747,16 @@ async def m_admin_bots_list(message: Message, state: FSMContext) -> None:
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT b.bot_id, b.bot_username, b.bot_admin_id, b.created_by_id, b.is_active,
-                       cu.username AS creator_username
+                SELECT b.bot_id, b.bot_username, b.bot_admin_id, b.created_by_id,
+                       b.is_active, b.created_at,
+                       cu.username AS creator_username, cu.full_name AS creator_name,
+                       au.username AS admin_username, au.full_name AS admin_name
                 FROM bots b
-                LEFT JOIN constructor_users cu ON cu.user_id = COALESCE(b.created_by_id, b.bot_admin_id)
-                ORDER BY b.created_at DESC
+                LEFT JOIN constructor_users cu
+                    ON cu.user_id = COALESCE(b.created_by_id, b.bot_admin_id)
+                LEFT JOIN constructor_users au
+                    ON au.user_id = b.bot_admin_id
+                ORDER BY b.created_at DESC NULLS LAST, b.bot_id DESC
                 LIMIT 25
                 """
             )
@@ -671,16 +770,25 @@ async def m_admin_bots_list(message: Message, state: FSMContext) -> None:
 
     for r in rows:
         creator_id = r["created_by_id"] or r["bot_admin_id"]
-        creator_tag = f"@{r['creator_username']}" if r["creator_username"] else "username yo'q"
+        creator_label = format_user_label(
+            creator_id, r["creator_username"], r["creator_name"]
+        )
+        admin_label = format_user_label(
+            r["bot_admin_id"], r["admin_username"], r["admin_name"]
+        )
         status = "✅ Faol" if r["is_active"] else "🚫 O'chirilgan"
-        bot_tag = f"@{r['bot_username']}" if r["bot_username"] else str(r["bot_id"])
+        bot_tag = f"@{r['bot_username']}" if r["bot_username"] else f"Bot #{r['bot_id']}"
+        created_str = format_uz_time(r["created_at"])
         text = (
             f"🤖 <b>{bot_tag}</b> (<code>{r['bot_id']}</code>)\n"
             f"Holati: <b>{status}</b>\n"
-            f"Yaratgan: <code>{creator_id}</code> ({creator_tag})\n"
-            f"Bot admini ID: <code>{r['bot_admin_id']}</code>"
+            f"Yaratgan: {creator_label}\n"
+            f"Bot admini: {admin_label}\n"
+            f"Yaratilgan: <code>{created_str}</code>"
         )
-        await message.answer(text, reply_markup=bot_toggle_kb(r["bot_id"], bool(r["is_active"])))
+        await message.answer(
+            text, reply_markup=bot_admin_card_kb(r["bot_id"], bool(r["is_active"]))
+        )
 
 
 @master_dp.callback_query(F.data.startswith("toggle_bot:"))
@@ -690,42 +798,142 @@ async def cb_toggle_bot(callback: CallbackQuery) -> None:
         await callback.answer("Ruxsat yo'q", show_alert=True)
         return
 
-    _, raw_id, action = callback.data.split(":", 2)
-    bot_id = int(raw_id)
+    try:
+        _, raw_id, action = callback.data.split(":", 2)
+        bot_id = int(raw_id)
+    except ValueError:
+        await callback.answer("Noto'g'ri tugma", show_alert=True)
+        return
+
     turn_on = action == "on"
+    try:
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT bot_id, bot_token, bot_username, bot_admin_id FROM bots WHERE bot_id = $1",
+                bot_id,
+            )
+            if not row:
+                await callback.answer("Bot topilmadi", show_alert=True)
+                return
+            await conn.execute("UPDATE bots SET is_active = $1 WHERE bot_id = $2", turn_on, bot_id)
+
+        if turn_on:
+            await register_child_bot(
+                bot_id=row["bot_id"],
+                token=row["bot_token"],
+                admin_id=row["bot_admin_id"],
+                bot_username=row["bot_username"] or "",
+                set_webhook=bool(WEBHOOK_HOST),
+            )
+        else:
+            await unregister_child_bot(bot_id=bot_id, delete_webhook=True)
+
+        if callback.message:
+            old_text = callback.message.text or ""
+            new_text = old_text.replace(
+                "Holati: ✅ Faol" if not turn_on else "Holati: 🚫 O'chirilgan",
+                "Holati: ✅ Faol" if turn_on else "Holati: 🚫 O'chirilgan",
+            )
+            try:
+                await callback.message.edit_text(
+                    new_text, reply_markup=bot_admin_card_kb(bot_id, turn_on)
+                )
+            except TelegramAPIError:
+                pass
+        await callback.answer("Bot yoqildi" if turn_on else "Bot o'chirildi", show_alert=True)
+    except Exception as exc:
+        logger.exception("cb_toggle_bot xato (%s): %s", bot_id, exc)
+        await callback.answer(f"Xatolik: {exc}", show_alert=True)
+
+
+@master_dp.callback_query(F.data.startswith("sa_purge_ask:"))
+async def cb_sa_purge_ask(callback: CallbackQuery) -> None:
+    u = callback.from_user
+    if not is_super_admin(u.id if u else None) or not db_pool or not callback.data:
+        await callback.answer("Ruxsat yo'q", show_alert=True)
+        return
+
+    try:
+        bot_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Noto'g'ri ID", show_alert=True)
+        return
 
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT bot_id, bot_token, bot_username, bot_admin_id FROM bots WHERE bot_id = $1",
+            "SELECT bot_id, bot_username, bot_admin_id, created_by_id FROM bots WHERE bot_id = $1",
             bot_id,
         )
-        if not row:
-            await callback.answer("Bot topilmadi", show_alert=True)
-            return
-        await conn.execute("UPDATE bots SET is_active = $1 WHERE bot_id = $2", turn_on, bot_id)
+    if not row:
+        if callback.message:
+            try:
+                await callback.message.delete()
+            except TelegramAPIError:
+                pass
+        await callback.answer("Bot allaqachon o'chirilgan", show_alert=True)
+        return
 
-    if turn_on:
-        await register_child_bot(
-            bot_id=row["bot_id"],
-            token=row["bot_token"],
-            admin_id=row["bot_admin_id"],
-            bot_username=row["bot_username"] or "",
-            set_webhook=bool(WEBHOOK_HOST),
-        )
-    else:
-        await unregister_child_bot(bot_id=bot_id, delete_webhook=True)
-
+    tag = f"@{row['bot_username']}" if row["bot_username"] else f"Bot #{bot_id}"
+    owner_id = row["created_by_id"] or row["bot_admin_id"]
     if callback.message:
-        old_text = callback.message.text or ""
-        new_text = old_text.replace(
-            "Holati: ✅ Faol" if not turn_on else "Holati: 🚫 O'chirilgan",
-            "Holati: ✅ Faol" if turn_on else "Holati: 🚫 O'chirilgan",
+        await callback.message.edit_text(
+            f"⚠️ <b>{tag}</b> (<code>{bot_id}</code>) sizdan uziladi.\n"
+            f"Admin/egasi ID: <code>{owner_id}</code>, token, kinolar, kanallar va foydalanuvchilar "
+            f"<b>butunlay o'chiriladi</b>. Tasdiqlaysizmi?",
+            reply_markup=confirm_purge_kb(bot_id),
         )
+    await callback.answer()
+
+
+@master_dp.callback_query(F.data.startswith("sa_purge_no:"))
+async def cb_sa_purge_no(callback: CallbackQuery) -> None:
+    if callback.message:
         try:
-            await callback.message.edit_text(new_text, reply_markup=bot_toggle_kb(bot_id, turn_on))
-        except Exception:
+            await callback.message.edit_text("Bekor qilindi.")
+        except TelegramAPIError:
             pass
-    await callback.answer("Bot yoqildi" if turn_on else "Bot o'chirildi")
+    await callback.answer()
+
+
+@master_dp.callback_query(F.data.startswith("sa_purge_yes:"))
+async def cb_sa_purge_yes(callback: CallbackQuery) -> None:
+    u = callback.from_user
+    if not is_super_admin(u.id if u else None) or not db_pool or not callback.data:
+        await callback.answer("Ruxsat yo'q", show_alert=True)
+        return
+
+    try:
+        bot_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Noto'g'ri ID", show_alert=True)
+        return
+
+    try:
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT bot_id, bot_token, bot_username FROM bots WHERE bot_id = $1",
+                bot_id,
+            )
+        if not row:
+            if callback.message:
+                try:
+                    await callback.message.delete()
+                except TelegramAPIError:
+                    pass
+            await callback.answer("Bazadan allaqachon o'chirilgan", show_alert=True)
+            return
+
+        await purge_bot_completely(bot_id=row["bot_id"], token=row["bot_token"])
+        tag = f"@{row['bot_username']}" if row["bot_username"] else str(bot_id)
+        if callback.message:
+            try:
+                await callback.message.delete()
+            except TelegramAPIError:
+                pass
+        await callback.answer(f"{tag} butunlay o'chirildi", show_alert=True)
+    except Exception as exc:
+        logger.exception("cb_sa_purge_yes xato (%s): %s", bot_id, exc)
+        await callback.answer(f"Xatolik: {exc}", show_alert=True)
 
 
 @master_dp.message(F.text == "➕ Kino bot yaratish")
@@ -840,7 +1048,7 @@ async def m_my_bots(message: Message, state: FSMContext) -> None:
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT bot_username, bot_admin_id, is_active
+                SELECT bot_username, bot_admin_id, is_active, created_at
                 FROM bots
                 WHERE created_by_id = $1 OR bot_admin_id = $1
                 ORDER BY created_at DESC
@@ -853,7 +1061,8 @@ async def m_my_bots(message: Message, state: FSMContext) -> None:
         await message.answer("Sizda hali botlar yo'q.")
         return
     text = "🤖 <b>Sizning botlaringiz:</b>\n" + "\n".join(
-        f"• @{r['bot_username']} (admin: <code>{r['bot_admin_id']}</code>, {'faol' if r['is_active'] else 'o‘chirilgan'})"
+        f"• @{r['bot_username']} (admin: <code>{r['bot_admin_id']}</code>, "
+        f"{'faol' if r['is_active'] else 'o‘chirilgan'}, {format_uz_time(r['created_at'])})"
         for r in rows
     )
     await message.answer(text)
@@ -1284,7 +1493,7 @@ async def unregister_child_bot(bot_id: int, delete_webhook: bool = False) -> Non
         c_bot = entry[0]
         if delete_webhook:
             try:
-                await c_bot.delete_webhook(drop_pending_updates=False)
+                await c_bot.delete_webhook(drop_pending_updates=True)
             except Exception:
                 pass
         try:
@@ -1368,8 +1577,10 @@ async def on_startup(app: web.Application) -> None:
     )
     db_pool = await init_db_pool()
     if WEBHOOK_HOST:
+        url = f"{WEBHOOK_HOST}{MASTER_WEBHOOK_PATH}"
         try:
-            await master_bot.set_webhook(f"{WEBHOOK_HOST}{MASTER_WEBHOOK_PATH}")
+            await master_bot.set_webhook(url)
+            logger.info("Master webhook o'rnatildi: %s", url)
         except Exception as exc:
             logger.warning("Master webhook xato: %s", exc)
     if db_pool:
